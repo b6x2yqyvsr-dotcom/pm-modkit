@@ -325,6 +325,9 @@ class ModkitApp:
         # UnityCache 目录名也就没变，游戏认为缓存还新鲜 —— 你改的贴图/数据
         # 一个都不会生效，而界面上完全看不出问题。这是「改了不显示」的头号原因。
         self.apk_bump = True
+        #: 换贴图时怎么生成遮挡层（alpha）。auto = 图本身有透明就用它，
+        #: 没有就沿用原贴图的剪影 —— 否则矩形图会糊住整个背景。
+        self.mask_mode = "auto"
         self.apk_keystore = str(apkbuild.default_keystore() or "")
         self.cache_full = False
         self.show_export = False
@@ -906,6 +909,14 @@ class ModkitApp:
         if not can and assetops.replace_note(e):
             imgui.same_line()
             _text_colored(DIM, assetops.replace_note(e))
+        # 换贴图时怎么生成遮挡层（只对图片有意义）
+        if assetops.asset_kind(e) == assetops.KIND_IMAGE:
+            imgui.same_line()
+            _text_colored(DIM, "遮挡层")
+            imgui.same_line()
+            self._mask_combo()
+            if self.mask_mode == "auto":
+                _text_colored(DIM, "  有透明就用它，没有就沿用原剪影")
         imgui.same_line()
         imgui.begin_disabled(not mod)
         if imgui.button("撤销此资源"):
@@ -1072,6 +1083,18 @@ class ModkitApp:
 
         self.start(f"导出 {e.display}", job)
 
+    def _mask_combo(self) -> None:
+        """遮挡层选择（换贴图时用）。"""
+        modes = assetops.MASK_MODES
+        cur = next((i for i, (k, _) in enumerate(modes) if k == self.mask_mode), 0)
+        imgui.set_next_item_width(190)
+        ch, ci = imgui.combo("##maskmode", cur, [lab for _, lab in modes])
+        if ch:
+            self.mask_mode = modes[ci][0]
+        _tip("换贴图时怎么生成遮挡层（alpha）\n"
+             "游戏里莫蒂是抠好的剪影，矩形图会糊住背景\n"
+             "「自动」= 图本身有透明就用它，没有就沿用原剪影")
+
     def _replace_asset(self, b: Bundle, e) -> None:
         kind = assetops.asset_kind(e)
         filters = {
@@ -1082,7 +1105,8 @@ class ModkitApp:
         got = self.pick_open(f"选择替换文件（{e.type}）", filters, multi=False)
         if not got:
             return
-        res = assetops.import_asset(b, e, got[0], resize=True)
+        res = assetops.import_asset(b, e, got[0], resize=True,
+                                     mask=self.mask_mode)
         if res.ok:
             self.log(f"✓ {b.name} / {e.display}：{res.message}")
             self._img_cache.clear()

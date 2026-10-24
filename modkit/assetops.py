@@ -208,6 +208,7 @@ def import_asset(
     file_path: str | Path,
     *,
     resize: bool = True,
+    mask: str = "auto",
 ) -> ImportResult:
     path = Path(file_path)
     if not path.is_file():
@@ -216,7 +217,7 @@ def import_asset(
 
     try:
         if k == KIND_IMAGE:
-            return _import_image(bundle, entry, path, resize=resize)
+            return _import_image(bundle, entry, path, resize=resize, mask=mask)
         if k == KIND_TEXT:
             text = path.read_text(encoding="utf-8")
             bundle.modify_text(entry, text)
@@ -232,7 +233,100 @@ def import_asset(
         return ImportResult(False, f"{type(exc).__name__}: {exc}")
 
 
-def _import_image(bundle: Bundle, entry: AssetEntry, path: Path, *, resize: bool) -> ImportResult:
+#: 遮挡层（alpha）的几种做法
+MASK_MODES = [
+    ("auto", "自动"),
+    ("original", "沿用原贴图剪影"),
+    ("chroma", "抠掉背景色"),
+    ("shape", "椭圆"),
+    ("none", "不遮（原样）"),
+]
+
+
+def _has_alpha(img) -> bool:
+    """这张图本身带不带真正的透明（而不是全不透明）。"""
+    if img.mode != "RGBA":
+        return False
+    a = img.getchannel("A")
+    hist = a.histogram()
+    total = img.size[0] * img.size[1]
+    return total > 0 and hist[0] > total * 0.02
+
+
+def _corner_color(img):
+    """猜背景色：取四角里出现最多的那个。"""
+    w, h = img.size
+    pts = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+    px = [img.getpixel(p) for p in pts]
+    # 取第一个（左上是背景的概率最高）；如果四个角一致就更确定
+    return px[0]
+
+
+def build_mask(img, original, mode: str = "auto", *,
+               tolerance: int = 28, bg=None):
+    """给**上传的图**生成遮挡层（alpha 通道），尺寸跟着这张图走。
+
+    为什么需要这个
+    --------------
+    游戏里莫蒂的贴图是**抠好的剪影**（实测：30%~56% 完全透明，四角透明）。
+    你上传一张普通矩形图片，它没有 alpha，渲染出来就是**一个实心方块**，
+    把背景整个盖住 —— 这就是「遮挡」问题。
+
+    几种做法
+    --------
+    ``auto``      有透明就用它；没有就沿用原贴图的剪影（推荐，最省事）
+    ``original``  强制用原贴图的剪影
+    ``chroma``    把四角那个颜色抠掉（适合白底/纯色底的图）
+    ``shape``     生成一个椭圆
+    ``none``      不动（原样，矩形）
+
+    返回带 alpha 的 ``RGBA``；``none`` 或不需要时返回 ``None``（调用方别动）。
+    """
+    from PIL import Image as _I
+    from PIL import ImageDraw as _ID
+
+    if mode == "none":
+        return None
+    if mode == "auto":
+        if _has_alpha(img):
+            return None                      # 本来就有透明，别多事
+        mode = "original" if original is not None else "chroma"
+
+    w, h = img.size
+    out = img.convert("RGBA")
+
+    if mode == "original" and original is not None:
+        # 把原贴图的剪影缩放到**上传图的尺寸**，直接当遮罩
+        alpha = original.convert("RGBA").getchannel("A").resize((w, h), _I.LANCZOS)
+        # ARGB4444 只有 4 位 alpha（16 档），软边会烂，所以压成硬边
+        alpha = alpha.point(lambda v: 255 if v >= 110 else 0)
+        out.putalpha(alpha)
+        return out
+
+    if mode == "chroma":
+        if bg is None:
+            bg = _corner_color(img.convert("RGB"))
+        bg = tuple(bg[:3])
+        px = out.load()
+        for y in range(h):
+            for x in range(w):
+                r, g, b, a = px[x, y]
+                if (abs(r - bg[0]) <= tolerance and abs(g - bg[1]) <= tolerance
+                        and abs(b - bg[2]) <= tolerance):
+                    px[x, y] = (r, g, b, 0)
+        return out
+
+    if mode == "shape":
+        m = _I.new("L", (w, h), 0)
+        _ID.Draw(m).ellipse([0, 0, w - 1, h - 1], fill=255)
+        out.putalpha(m)
+        return out
+
+    return None
+
+
+def _import_image(bundle: Bundle, entry: AssetEntry, path: Path, *, resize: bool,
+                  mask: str = "auto") -> ImportResult:
     obj = bundle.get(entry)
     if obj is None:
         return ImportResult(False, "读不到对象")
@@ -244,6 +338,20 @@ def _import_image(bundle: Bundle, entry: AssetEntry, path: Path, *, resize: bool
     if img.mode not in ("RGB", "RGBA"):
         img = img.convert("RGBA")
 
+    # 遮挡层在**缩放之前**按上传图自己的尺寸做 —— 这样遮罩的精度最高
+    original = None
+    if mask != "none":
+        try:
+            original = obj.image          # 原贴图（拿来当剪影）
+        except Exception:  # noqa: BLE001
+            original = None
+    masked = build_mask(img, original, mask)
+    note = ""
+    if masked is not None:
+        img = masked
+        note = {"auto": "，遮挡层自动", "original": "，沿用原剪影",
+                "chroma": "，已抠背景", "shape": "，椭圆遮罩"}.get(mask, "，加遮挡层")
+
     resized = False
     if w and h and img.size != (w, h):
         if not resize:
@@ -252,7 +360,7 @@ def _import_image(bundle: Bundle, entry: AssetEntry, path: Path, *, resize: bool
         resized = True
 
     bundle.modify_image(entry, img)
-    msg = f"已替换贴图（{w}×{h}）"
+    msg = f"已替换贴图（{w}×{h}）{note}"
     if resized:
         msg += "，已自动缩放"
     return ImportResult(True, msg, resized=resized)

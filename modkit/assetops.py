@@ -209,6 +209,7 @@ def import_asset(
     *,
     resize: bool = True,
     mask: str = "auto",
+    mesh: str = "auto",
 ) -> ImportResult:
     path = Path(file_path)
     if not path.is_file():
@@ -217,7 +218,8 @@ def import_asset(
 
     try:
         if k == KIND_IMAGE:
-            return _import_image(bundle, entry, path, resize=resize, mask=mask)
+            return _import_image(bundle, entry, path, resize=resize,
+                                 mask=mask, mesh=mesh)
         if k == KIND_TEXT:
             text = path.read_text(encoding="utf-8")
             bundle.modify_text(entry, text)
@@ -325,8 +327,100 @@ def build_mask(img, original, mode: str = "auto", *,
     return None
 
 
+def find_sprite_for_texture(bundle, texture_entry):
+    """找出引用这张 Texture2D 的 Sprite（同包里 1:1，同名）。"""
+    try:
+        pid = texture_entry.path_id
+    except AttributeError:
+        return None
+    for a in bundle.assets:
+        if a.type != "Sprite":
+            continue
+        tree = bundle.read_typetree(a)
+        if not isinstance(tree, dict):
+            continue
+        ref = ((tree.get("m_RD") or {}).get("texture") or {}).get("m_PathID")
+        if ref == pid:
+            return a
+    return None
+
+
+def flatten_sprite_mesh(bundle, sprite_entry) -> str:
+    """把 Sprite 的「紧贴网格」换成覆盖整块贴图的矩形。
+
+    为什么要动它
+    ------------
+    这个游戏的 Sprite 是 Unity **Tight packing** 生成的：按贴图 alpha 剪影
+    生成一个多边形网格（实测 5~39 个顶点）。网格的顶点位置是**烘焙死的**，
+    换一张形状不同的贴图，超出旧剪影的像素**根本不会被画出来** ——
+    表现就是「破碎 / 缺一块 / 被遮挡」。
+
+    怎么算
+    ------
+    * **位置**：取原网格所有顶点的包围盒，铺成 4 个角。
+    * **UV**：一律写 0。不是偷懒 —— 实测 **154 个 Sprite 的 UV 数据全是零**，
+      游戏压根不用顶点 UV，是按 sprite 的 ``textureRect`` 自己算的。
+      照抄原来的零值最安全。
+    * **绕向**：沿用原网格第一个三角形的绕向，避免正反面搞反。
+
+    只在「替换贴图之后」调用；形状跟原来一致的话不需要动。
+    """
+    import struct as _s
+
+    tree = bundle.read_typetree(sprite_entry)
+    if not isinstance(tree, dict):
+        return "读不到 Sprite"
+    rd = tree.get("m_RD") or {}
+    vd = rd.get("m_VertexData") or {}
+    n = int(vd.get("m_VertexCount") or 0)
+    dat = vd.get("m_DataSize") or b""
+    if n < 3 or len(dat) < n * 12:
+        return "顶点数据不完整，跳过"
+
+    pos = [_s.unpack_from("<3f", dat, i * 12) for i in range(n)]
+    xs = [p[0] for p in pos]
+    ys = [p[1] for p in pos]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    if x1 - x0 <= 0 or y1 - y0 <= 0:
+        return "包围盒无效，跳过"
+
+    # 4 个角（左下、右下、右上、左上）
+    quad = [(x0, y0, 0.0), (x1, y0, 0.0), (x1, y1, 0.0), (x0, y1, 0.0)]
+
+    # 绕向：拿原网格第一个三角形判断，保证跟原来同一个面朝外
+    subs = rd.get("m_SubMeshes") or []
+    idx = list(rd.get("m_IndexBuffer") or [])
+    ccw = True
+    if len(idx) >= 3:
+        a, b, c = pos[idx[0] % n], pos[idx[1] % n], pos[idx[2] % n]
+        cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        ccw = cross > 0
+    tris = [0, 1, 2, 0, 2, 3] if ccw else [0, 2, 1, 0, 3, 2]
+
+    # 位置块（4×12=48，天然 16 对齐）+ UV 块（4×8=32 全零）
+    body = b"".join(_s.pack("<3f", *p) for p in quad) + b"\0" * (4 * 8)
+
+    vd["m_VertexCount"] = 4
+    vd["m_DataSize"] = body
+    if subs:
+        subs[0]["firstByte"] = 0
+        subs[0]["indexCount"] = 6
+        subs[0]["vertexCount"] = 4
+        subs[0]["firstVertex"] = 0
+        subs[0]["baseVertex"] = 0
+        subs[0]["topology"] = 0
+    else:
+        return "没有 m_SubMeshes，跳过"
+    rd["m_IndexBuffer"] = tris
+    # packingMode 从 Tight 改成 Rectangle（bit0 packed=1, bits1-4 = 1），保留旋转位
+    rd["settingsRaw"] = (int(rd.get("settingsRaw") or 64) & ~0x1F) | 0x1 | (1 << 1)
+
+    bundle.modify_typetree(sprite_entry, tree)
+    return f"网格已换成矩形（{n} 顶点 → 4）"
+
+
 def _import_image(bundle: Bundle, entry: AssetEntry, path: Path, *, resize: bool,
-                  mask: str = "auto") -> ImportResult:
+                  mask: str = "auto", mesh: str = "auto") -> ImportResult:
     obj = bundle.get(entry)
     if obj is None:
         return ImportResult(False, "读不到对象")
@@ -363,4 +457,10 @@ def _import_image(bundle: Bundle, entry: AssetEntry, path: Path, *, resize: bool
     msg = f"已替换贴图（{w}×{h}）{note}"
     if resized:
         msg += "，已自动缩放"
+
+    # 网格：形状变了就得把「紧贴网格」拍平成矩形，否则新图会被旧剪影裁碎
+    if mesh != "keep":
+        spr = find_sprite_for_texture(bundle, entry)
+        if spr is not None:
+            msg += "；" + flatten_sprite_mesh(bundle, spr)
     return ImportResult(True, msg, resized=resized)

@@ -328,6 +328,8 @@ class ModkitApp:
         #: 换贴图时怎么生成遮挡层（alpha）。auto = 图本身有透明就用它，
         #: 没有就沿用原贴图的剪影 —— 否则矩形图会糊住整个背景。
         self.mask_mode = "auto"
+        #: 换贴图时怎么处理 Sprite 网格。auto = 拍平成矩形（保证新图完整显示）
+        self.mesh_mode = "auto"
         self.apk_keystore = str(apkbuild.default_keystore() or "")
         self.cache_full = False
         self.show_export = False
@@ -917,6 +919,10 @@ class ModkitApp:
             self._mask_combo()
             if self.mask_mode == "auto":
                 _text_colored(DIM, "  有透明就用它，没有就沿用原剪影")
+            imgui.same_line()
+            _text_colored(DIM, "网格")
+            imgui.same_line()
+            self._mesh_combo()
         imgui.same_line()
         imgui.begin_disabled(not mod)
         if imgui.button("撤销此资源"):
@@ -1095,6 +1101,19 @@ class ModkitApp:
              "游戏里莫蒂是抠好的剪影，矩形图会糊住背景\n"
              "「自动」= 图本身有透明就用它，没有就沿用原剪影")
 
+    def _mesh_combo(self) -> None:
+        """网格处理方式（换贴图时用）。"""
+        modes = [("auto", "拍平成矩形"), ("keep", "保留原网格")]
+        cur = 0 if self.mesh_mode == "auto" else 1
+        imgui.set_next_item_width(140)
+        ch, ci = imgui.combo("##meshmode", cur, [lab for _, lab in modes])
+        if ch:
+            self.mesh_mode = modes[ci][0]
+        _tip("游戏里的 Sprite 是按贴图剪影生成的**紧贴网格**（5~39 个顶点）\n"
+             "换形状不同的图，超出旧剪影的部分不会被画出来 —— 表现就是破碎/缺块\n"
+             "「拍平成矩形」= 把网格换成覆盖整块贴图的四边形，新图完整显示\n"
+             "「保留原网格」= 只在你确定新图形状跟原来一样时用")
+
     def _replace_asset(self, b: Bundle, e) -> None:
         kind = assetops.asset_kind(e)
         filters = {
@@ -1106,7 +1125,7 @@ class ModkitApp:
         if not got:
             return
         res = assetops.import_asset(b, e, got[0], resize=True,
-                                     mask=self.mask_mode)
+                                     mask=self.mask_mode, mesh=self.mesh_mode)
         if res.ok:
             self.log(f"✓ {b.name} / {e.display}：{res.message}")
             self._img_cache.clear()

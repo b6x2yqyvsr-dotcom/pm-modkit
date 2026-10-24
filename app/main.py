@@ -321,7 +321,10 @@ class ModkitApp:
         self.apk_src = ""
         self.apk_out = ""
         self.apk_sign = True
-        self.apk_bump = False
+        # 默认**开**。关了的话：装到跑过游戏的设备上，manifest 版本没变、
+        # UnityCache 目录名也就没变，游戏认为缓存还新鲜 —— 你改的贴图/数据
+        # 一个都不会生效，而界面上完全看不出问题。这是「改了不显示」的头号原因。
+        self.apk_bump = True
         self.apk_keystore = str(apkbuild.default_keystore() or "")
         self.cache_full = False
         self.show_export = False
@@ -1326,6 +1329,11 @@ class ModkitApp:
                     got = self.pick_save("保存 APK", self.apk_out or "mod.apk", F_APK)
                     if got:
                         self.apk_out = got
+                _, self.apk_bump = imgui.checkbox(
+                    "版本 +1（让缓存失效，否则改动不显示）", self.apk_bump)
+                if not self.apk_bump:
+                    _text_colored(WARN, "⚠ 关掉这个的话，装到跑过游戏的设备上"
+                                        "改动可能不生效 —— 缓存还是旧的")
                 _, self.apk_sign = imgui.checkbox("重签名（必须，否则装不上）", self.apk_sign)
                 _, self.apk_keystore = imgui.input_text("keystore", self.apk_keystore)
                 st = apkbuild.toolchain_status()
